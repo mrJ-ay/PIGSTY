@@ -44,6 +44,42 @@ def decompose_hangul(text: str) -> str:
     return "".join(result)
 
 
+# 두벌식 자판 배열 (영문 자판으로 입력된 한글 → 자모)
+DUBEOLSIK_MAP = {
+    'q': 'ㅂ', 'w': 'ㅈ', 'e': 'ㄷ', 'r': 'ㄱ', 't': 'ㅅ', 'y': 'ㅛ', 'u': 'ㅕ', 'i': 'ㅑ', 'o': 'ㅐ', 'p': 'ㅔ',
+    'a': 'ㅁ', 's': 'ㄴ', 'd': 'ㅇ', 'f': 'ㄹ', 'g': 'ㅎ', 'h': 'ㅗ', 'j': 'ㅓ', 'k': 'ㅏ', 'l': 'ㅣ',
+    'z': 'ㅋ', 'x': 'ㅌ', 'c': 'ㅊ', 'v': 'ㅍ', 'b': 'ㅠ', 'n': 'ㅜ', 'm': 'ㅡ',
+    'Q': 'ㅃ', 'W': 'ㅉ', 'E': 'ㄸ', 'R': 'ㄲ', 'T': 'ㅆ', 'O': 'ㅒ', 'P': 'ㅖ',
+}
+
+
+def english_to_jamo(text: str) -> str:
+    """영문 자판으로 입력한 한글을 자모 문자열로 변환합니다 (예: 'tlqkf' -> 'ㅅㅣㅂㅏㄹ')"""
+    return "".join(DUBEOLSIK_MAP.get(ch, ch) for ch in text)
+
+
+def compose_jamo(text: str) -> str:
+    """자모 문자열을 완성형 한글로 결합합니다 (예: 'ㅅㅣㅂㅏㄹ' -> '시발')"""
+    result = []
+    i = 0
+    length = len(text)
+    while i < length:
+        ch = text[i]
+        if ch in CHOSUNG_LIST and i + 1 < length and text[i + 1] in JUNGSUNG_LIST:
+            cho = CHOSUNG_LIST.index(ch)
+            jung = JUNGSUNG_LIST.index(text[i + 1])
+            i += 2
+            jong = 0
+            if i < length and text[i] in JONGSUNG_LIST[1:]:
+                jong = JONGSUNG_LIST.index(text[i])
+                i += 1
+            result.append(chr(0xAC00 + (cho * 21 + jung) * 28 + jong))
+        else:
+            result.append(ch)
+            i += 1
+    return "".join(result)
+
+
 # =====================================================================
 # 금칙어 사전
 # =====================================================================
@@ -61,6 +97,7 @@ PROFANITY_KEYWORDS = [
     "니엄마", "니아빠", "니애미", "니애비", "엠창", "애미", "애비",
     "한남충", "한녀충", "틀딱", "홍어", "일베", "페미나치", "맘충",
     "죽어라", "나가죽어", "살인", "자살해",
+    "shangus",
 ]
 
 # 2. 음란성 / 선정성
@@ -140,38 +177,51 @@ def inspect_content(title: str, content: str, tags: str = "") -> Tuple[bool, Opt
     """
     full_text = f"{title} {content} {tags}"
     cleaned = clean_text(full_text)
+    lower_text = full_text.lower()
+    cleaned_lower = cleaned.lower()
     jamo_text = decompose_hangul(full_text)
+
+    # 영문 자판으로 입력한 한글 복원 (예: tlqkf -> 시발, TLQKF -> 시발)
+    eng_jamo = english_to_jamo(lower_text) + " " + english_to_jamo(full_text)
+    eng_hangul = compose_jamo(english_to_jamo(lower_text)) + " " + compose_jamo(english_to_jamo(full_text))
+
+    def keyword_hit(kw: str) -> bool:
+        k = kw.lower()
+        return k in lower_text or k in cleaned_lower or k in eng_hangul
 
     # 1. 정치 드립 / 정쟁 / 정치인 비하 검사
     for kw in POLITICAL_KEYWORDS:
-        if kw in full_text or kw in cleaned:
+        if keyword_hit(kw):
             return True, "정치 드립 및 특정 정치인 언급 금지", kw
 
     # 2. 선정성 키워드 검사 (정확 일치 및 공백 제거 일치)
     for kw in SEXUAL_KEYWORDS:
-        if kw in full_text or kw in cleaned:
+        if keyword_hit(kw):
             return True, "음란/선정적 표현 감지", kw
 
     # 3. 욕설/비하 키워드 검사 (단, '존맛' 등 긍정적 합성어 예외 고려)
     for kw in PROFANITY_KEYWORDS:
         if kw == "존맛":
             continue
-        if kw in full_text or kw in cleaned:
+        if keyword_hit(kw):
             return True, "욕설 및 비하 표현 감지", kw
 
     # 4. 우회 정규식 패턴 검사 (특수문자/숫자 침투)
     for pattern, reason in FUZZY_PATTERNS:
-        m = pattern.search(full_text)
-        if m:
-            return True, reason, m.group(0)
+        for target in (full_text, eng_hangul):
+            m = pattern.search(target)
+            if m:
+                return True, reason, m.group(0)
 
     # 5. 자모 분해 패턴 검사 (자모 분리 우회)
     for pattern, reason in JAMO_PATTERNS:
-        m = pattern.search(jamo_text)
-        if m:
-            return True, reason, m.group(0)
+        for target in (jamo_text, eng_jamo):
+            m = pattern.search(target)
+            if m:
+                return True, reason, m.group(0)
 
     # 6. 순수 초성 우회 패턴 검사 (원문 기준)
+    #    영문 자판 문자열에는 적용하지 않음 (예: 'message' -> 'ㄴㅁㅎ' 오탐 방지)
     for pattern, reason in CHOSUNG_PATTERNS:
         m = pattern.search(full_text)
         if m:
